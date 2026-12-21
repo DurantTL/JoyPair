@@ -11,6 +11,8 @@
 //!   (HID Control) finishes configuring.
 //! - Full 49-byte `OUTPUT 0x01` setup including `0x08 0x00` (Fast Connect / SLEEP).
 
+mod charge;
+
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
@@ -133,6 +135,7 @@ struct Connection {
     stall_disconnect_sent: bool,
     hid_ready: bool,
     reassembler: AclReassembler,
+    charge: Option<charge::Poll>,
     packet_num: u8,
     setup_queue: VecDeque<(u8, Vec<u8>)>,
     /// Currently in-flight setup subcommand: `(subcmd, args, sent_at, attempts)`.
@@ -172,6 +175,7 @@ impl Connection {
             stall_disconnect_sent: false,
             hid_ready: false,
             reassembler: AclReassembler::default(),
+            charge: charge::Poll::configured(),
             packet_num: 0,
             setup_queue: VecDeque::new(),
             inflight_subcmd: None,
@@ -1677,6 +1681,30 @@ impl HciHost {
                     conn.inflight_subcmd = Some((subcmd, args, now, 1));
                 }
             }
+            if conn.kind_confirmed
+                && conn.kind != ControllerKind::ProController
+                && !conn.has_pending_setup()
+                && let Some(poll) = &mut conn.charge
+            {
+                let busy = conn
+                    .last_ack_at
+                    .is_some_and(|at| now.duration_since(at) < inter_cmd_gap)
+                    || conn
+                        .last_acl_tx_at
+                        .is_some_and(|at| now.duration_since(at) < Duration::from_millis(500));
+                if let Some(cmd) = poll.next(now, conn.addr, busy) {
+                    let payload = l2cap::build_joycon_subcommand(conn.packet_num, cmd, &[]);
+                    let frame = l2cap::wrap_l2cap(conn.interrupt.remote_cid, &payload);
+                    match transport.send_acl(conn.handle, 0x00, &frame) {
+                        Ok(()) => {
+                            conn.packet_num = (conn.packet_num + 1) & 0x0F;
+                            conn.in_flight_acl = conn.in_flight_acl.saturating_add(1);
+                            conn.last_acl_tx_at = Some(now);
+                        }
+                        Err(error) => poll.send_failed(conn.addr, cmd, &error),
+                    }
+                }
+            }
         }
 
         // Once all active controllers have completed their setup queue, resume
@@ -1706,6 +1734,9 @@ impl HciHost {
         let parsed = l2cap::parse_joycon_hid_packet(conn_kind, data);
         match parsed {
             Some(JoyConHidPacket::SubcmdReply { ack, subcmd, data }) => {
+                if let Some(poll) = &mut conn.charge {
+                    poll.reply(conn.addr, conn.kind, subcmd, ack, &data);
+                }
                 let was_ours =
                     conn.inflight_subcmd
                         .as_ref()
@@ -2424,5 +2455,47 @@ mod tests {
         assert_eq!(frame[5], 0x01);
         assert_eq!(frame[15], 0x03);
         assert_eq!(frame[16], 0x30);
+    }
+
+    #[test]
+    fn charge_probe_uses_shared_packet_counter_and_leaves_setup_free() {
+        let mut t = MockTransport::default();
+        let mut host = HciHost::with_store(KeyStore::in_memory(), false);
+        let addr = BdAddr::parse("02:AA:BB:CC:DD:19").unwrap();
+        let mut conn = Connection::new(2, addr, false, Some(ControllerKind::JoyConRight), None, 1);
+        conn.hid_ready = true;
+        conn.interrupt.remote_cid = 0x45;
+        conn.interrupt.local_cid = 0x41;
+        conn.packet_num = 15;
+        conn.charge = None;
+        host.connections.insert(2, conn);
+        host.flush_setup_queues(&mut t).unwrap();
+        assert!(t.sent_acls.is_empty());
+        host.connections.get_mut(&2).unwrap().charge = Some(charge::Poll::new(
+            Instant::now() - Duration::from_secs(46),
+            10,
+        ));
+        host.flush_setup_queues(&mut t).unwrap();
+        let frame = &t.sent_acls[0].2;
+        assert_eq!(frame.len(), 54);
+        assert_eq!(
+            &frame[4..16],
+            &[0xA2, 1, 15, 0, 1, 0x40, 0x40, 0, 1, 0x40, 0x40, 0x50]
+        );
+        assert_eq!(&frame[16..], &[0; 38]);
+        assert!(!host.connections[&2].has_pending_setup());
+        let mut reply = vec![0; 15];
+        reply[0] = 0x21;
+        reply[13] = 0xD0;
+        reply[14] = 0x50;
+        reply.extend_from_slice(&1462u16.to_le_bytes());
+        host.handle_l2cap_data(2, 0x41, &reply).unwrap();
+        host.connections.get_mut(&2).unwrap().last_acl_tx_at = None;
+        host.flush_setup_queues(&mut t).unwrap();
+        assert_eq!(t.sent_acls[1].2[6], 0);
+        assert_eq!(t.sent_acls[1].2[15], 0x52);
+        host.handle_disconnection_complete(&mut t, &[0, 2, 0, 0x13])
+            .unwrap();
+        assert!(host.connections.is_empty());
     }
 }
