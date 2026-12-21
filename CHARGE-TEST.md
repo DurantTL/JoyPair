@@ -4,6 +4,20 @@ Based on DurantTL/JoyPair fix/insignia-6655-8771 at e8719b77cf21d02a83da247ae679
 For the Insignia 6655:8771 and Yoventrax 9.21 pair. The probes read telemetry only.
 They cannot force charging or guarantee wakefulness.
 
+## Manufacturer guidance
+
+The printed Yoventrax manual, as transcribed by the owner, states verbatim
+
+> our Joy-Con can only be charged using a Nintendo Switch console or official Nintendo chargers
+
+> Is not compatible with third-party chargers available on the market.
+
+**If the third-party grip shows no repeatable net gain in rested voltage with keep-alive, stop the trial and use the official Nintendo Joy-Con Charging Grip (HAC-012) for Switch 1.** The Switch 2 Joy-Con 2 grip won’t fit. The manual supports official Nintendo chargers as a category without naming HAC-012. Compatibility with this pair remains untested. Even a positive result leaves the third-party grip outside the manufacturer’s stated support.
+
+The manual lists DC 3.7 V, 600 mAh × 2, Bluetooth 5.0, and support for Switch 1, OLED, Lite and PC. Switch 2 support is Bluetooth only, with no physical attachment or console wake. Charge for **more than three hours before first use** using supported hardware. The manual lists a lifetime warranty and gamepad@ioubang.com for support.
+
+The 3.7 V nominal rating and 600 mAh capacity establish neither a rail input rating nor a full-charge voltage. The 1680 raw threshold remains an experimental polling limit. It cannot terminate battery charging.
+
 ## Build and run
 
 Extract the whole archive. In x64 Developer PowerShell with Rust MSVC 1.99+,
